@@ -1,0 +1,81 @@
+name: "SlopGuard — AI Slopsquatting, Secret & License Audit"
+description: "Block AI-hallucinated npm/PyPI packages, leaked API keys, CVEs, and viral AGPL/GPL licenses on every pull request."
+author: "TIALLA"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  api-key:
+    description: "Optional SlopGuard Pro/Team API key (free for public repos)"
+    required: false
+    default: ""
+  fail-on-block:
+    description: "Fail the CI workflow when critical findings (hallucinated packages or leaked secrets) are detected"
+    required: false
+    default: "true"
+  endpoint:
+    description: "SlopGuard API endpoint"
+    required: false
+    default: "https://tialla.org/intel/slopguard/api/scan"
+
+outputs:
+  verdict:
+    description: "Audit verdict: pass, warn, or block"
+    value: ${{ steps.scan.outputs.verdict }}
+  score:
+    description: "Security score (0-100)"
+    value: ${{ steps.scan.outputs.score }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run SlopGuard Audit
+      id: scan
+      shell: bash
+      env:
+        SG_API_KEY: ${{ inputs.api-key }}
+        SG_ENDPOINT: ${{ inputs.endpoint }}
+        SG_FAIL_ON_BLOCK: ${{ inputs.fail-on-block }}
+      run: |
+        python3 - <<'PY'
+        import json, os, subprocess, sys, urllib.request
+        from pathlib import Path
+
+        pkg_json = Path("package.json").read_text(encoding="utf-8", errors="ignore") if Path("package.json").is_file() else ""
+        req_txt = Path("requirements.txt").read_text(encoding="utf-8", errors="ignore") if Path("requirements.txt").is_file() else ""
+        diff = ""
+        try:
+            diff = subprocess.check_output(["git", "diff", "HEAD~1", "HEAD"], text=True, stderr=subprocess.DEVNULL)[:120000]
+        except Exception:
+            pass
+
+        payload = json.dumps({
+            "source": "github-action",
+            "package_json": pkg_json,
+            "requirements_txt": req_txt,
+            "code": diff,
+            "check_registries": True,
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": "SlopGuard-GitHub-Action/1.0"}
+        if os.environ.get("SG_API_KEY"):
+            headers["Authorization"] = "Bearer " + os.environ["SG_API_KEY"]
+
+        req = urllib.request.Request(os.environ["SG_ENDPOINT"], data=payload, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            report = json.loads(resp.read().decode("utf-8"))
+
+        md = report.get("markdown", "")
+        print(md)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            Path(summary_path).write_text(md + "\n", encoding="utf-8")
+        out_path = os.environ.get("GITHUB_OUTPUT")
+        if out_path:
+            with open(out_path, "a", encoding="utf-8") as fh:
+                fh.write(f"verdict={report.get('verdict', 'pass')}\n")
+                fh.write(f"score={report.get('securityScore', 100)}\n")
+
+        if report.get("verdict") == "block" and os.environ.get("SG_FAIL_ON_BLOCK", "true").lower() == "true":
+            sys.exit(1)
+        PY
